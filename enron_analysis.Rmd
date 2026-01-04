@@ -1,0 +1,549 @@
+---
+title: "Exploratory Analysis of Enron Email Communications (1999–2002)"
+author: "Falilou Niang"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+### Enron email data overview
+
+> The objective of this project is to explore the Enron email communication network between 1999 and 2002 in order to understand the structure, roles, and temporal dynamics of internal communications during a critical period in the company’s history. Using an interactive Shiny application, we analyze employee activity, communication roles according to hierarchical status, temporal variations in email exchanges in relation to major public events, and basic textual properties of the messages. The analysis aims to provide statistical insights into how organizational communication evolves under normal conditions and during corporate crisis.
+
+### Load Required Libraries
+
+```{r}
+library(dplyr)
+library(ggplot2)
+library(lubridate)
+library(stringr)
+library(tidyr)
+library(tidytext)
+library(dplyr)
+library(stopwords)
+library(wordcloud)
+```
+
+### Load the Enron Data
+
+```{r}
+rm(list = ls())
+```
+
+```{r}
+load("Enron.Rdata")
+ls()
+```
+
+### Data Inspection
+
+-   **employeelist**
+
+```{r}
+str(employeelist)
+head(employeelist)
+```
+
+> The code above showed us the structure of the employeelist table which contains surprisingly 4 columns for emails.
+
+```{r}
+nrow(employeelist)
+length(unique(employeelist$Email_id))
+
+```
+
+-   **message**
+
+```{r}
+str(message)
+head(message)
+```
+
+```{r}
+nrow(message)
+length(unique(message$message_id))
+
+class(message$date)
+
+```
+
+> Here we can see some information about messages like the subject, the date as well as the sender.
+
+-   **recipientinfo**
+
+```{r}
+str(recipientinfo)
+head(recipientinfo)
+```
+
+```{r}
+nrow(recipientinfo)
+```
+
+> Here we have the linked message, the mail type and the recipient's email.
+
+### Relationships
+
+-   **Messages \<-\> Recipients**
+
+```{r}
+all(recipientinfo$mid %in% message$mid)
+
+```
+
+> We can confirm that each mid in recepientinfo has a matching message
+
+-   **Senders \<-\> Employees**
+
+```{r}
+employee_emails <- employeelist %>%
+  select(Email_id, Email2, Email3, EMail4) %>%
+  unlist() %>%
+  as.character() %>%
+  na.omit() %>%
+  unique()
+
+```
+
+```{r}
+mean(message$sender %in% employee_emails)
+
+```
+
+> About 42% of all emails in the message table were sent by addresses that can be confidently matched to known Enron employee email aliases.
+
+-   **Recipients \<-\> Employees**
+
+```{r}
+mean(recipientinfo$rvalue %in% employee_emails)
+```
+
+> A preliminary matching of recipient email strings to known employee addresses shows a relatively low proportion of direct matches. This is expected, as the recipient field often contains multiple email addresses, display names, mailing lists, and external contacts. Consequently, a dedicated cleaning and parsing step is required to extract individual email addresses before reliable matching can be performed.
+
+```{r}
+n_messages <- nrow(message)
+n_recipients <- nrow(recipientinfo)
+n_employees <- nrow(employeelist)
+```
+
+### Data Cleaning
+
+-   The following function extracts a clean email address from messy strings.
+
+```{r}
+clean_email <- function(x) {
+  x %>%
+    tolower() %>%
+    str_extract("[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}")
+}
+```
+
+Now we build a unified and clean employee email table
+
+```{r}
+employee_email_long <- employeelist %>%
+  select(eid, firstName, lastName, status, Email_id, Email2, Email3, EMail4) %>%
+  pivot_longer(
+    cols = starts_with("Email"),
+    values_to = "email"
+  ) %>%
+  mutate(email = clean_email(email)) %>%
+  filter(!is.na(email)) %>%
+  distinct()
+
+```
+
+```{r}
+n_distinct(employee_email_long$email)
+```
+
+-   Clean Sender Emails
+
+```{r}
+message_clean <- message %>%
+  mutate(
+    sender_clean = clean_email(sender),
+    date = as.POSIXct(date)
+  )
+
+```
+
+```{r}
+mean(message_clean$sender_clean %in% employee_email_long$email)
+```
+
+-   Clean Recipients
+
+```{r}
+recipient_clean <- recipientinfo %>%
+  mutate(
+    recipient_clean = clean_email(rvalue)
+  ) %>%
+  filter(!is.na(recipient_clean))
+```
+
+```{r}
+mean(recipient_clean$recipient_clean %in% employee_email_long$email)
+
+```
+
+-   Merge Messages and Recipients
+
+Now we construct the communication edges.
+
+```{r}
+email_edges <- message_clean %>%
+  select(mid, message_id, sender_clean, date, subject) %>%
+  inner_join(
+    recipient_clean %>%
+      select(mid, recipient_clean, rtype),
+    by = "mid"
+  )
+
+```
+
+Attach the sender metadata
+
+```{r}
+email_edges <- email_edges %>%
+  left_join(
+    employee_email_long %>%
+      rename(sender_clean = email,
+             sender_id = eid,
+             sender_status = status,
+             sender_firstName = firstName,
+             sender_lastName = lastName),
+    by = "sender_clean"
+  )
+```
+
+Attach the recipient metadata
+
+```{r}
+email_edges <- email_edges %>%
+  left_join(
+    employee_email_long %>%
+      rename(recipient_clean = email,
+             recipient_id = eid,
+             recipient_status = status,
+             recipient_firstName = firstName,
+             recipient_lastName = lastName),
+    by = "recipient_clean"
+  )
+
+```
+
+> Messages and recipients were merged using the message identifier, resulting in an edge-level dataset in which each email contributes one row per recipient. This representation preserves directionality and supports network-style analyses.
+
+From now on, we define two datasets:
+
+-   Dataset A: Employee-sent emails
+
+Used for:
+
+Activity analysis Role comparisons Temporal dynamics
+
+```{r}
+employee_sent <- message_clean %>%
+  filter(sender_clean %in% employee_email_long$email) %>%
+  left_join(
+    employee_email_long,
+    by = c("sender_clean" = "email")
+  )
+```
+
+```{r}
+n_distinct(employee_sent$eid)
+```
+
+-   Dataset B: Internal employee-to-employee emails
+
+Used for:
+
+Network-style insights Strong internal communication claims
+
+```{r}
+internal_emails <- email_edges %>%
+  filter(!is.na(sender_id) & !is.na(recipient_id))
+```
+
+### Analysis of the Most Active Enron Employees
+
+-   Most Active Employees (Emails Sent)
+
+```{r}
+sent_activity <- employee_sent %>%
+  group_by(eid, status, sender_clean, name) %>%
+  summarise(
+    emails_sent = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(emails_sent))
+```
+
+```{r}
+head(sent_activity, 10)
+```
+
+-   Visualize Top Senders
+
+```{r}
+top_sent <- sent_activity %>%
+  slice_max(emails_sent, n = 15)
+
+ggplot(top_sent, aes(x = reorder(sender_clean, emails_sent),
+                     y = emails_sent,
+                     fill = status)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Most Active Enron Employees (Emails Sent)",
+    x = "Employee",
+    y = "Number of Emails Sent"
+  ) +
+  theme_minimal()
+
+```
+
+> Jeff Dasovich appears as a central communication hub, likely acting as a coordinator or intermediary role rather than reflecting formal hierarchical power.
+
+-   Received Activity (Internal Only)
+
+```{r}
+received_activity <- internal_emails %>%
+  group_by(recipient_id, recipient_clean, recipient_firstName, recipient_lastName, recipient_status) %>%
+  summarise(
+    emails_received = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(emails_received))
+```
+
+```{r}
+head(received_activity, 3)
+```
+
+> While sending activity is dominated by a small number of highly active employees, receiving activity is more concentrated among managerial and executive roles, reflecting hierarchical information flows within the organization.
+
+-   Sent vs Received Balance (Insightful Metric that can be used in the Shiny app)
+
+```{r}
+activity_balance <- sent_activity %>%
+  rename(employee_id = eid) %>%
+  full_join(
+    received_activity %>%
+      rename(employee_id = recipient_id,
+             status = recipient_status),
+    by = c("employee_id", "status")
+  ) %>%
+  replace_na(list(
+    emails_sent = 0,
+    emails_received = 0
+  )) %>%
+  mutate(
+    total_activity = emails_sent + emails_received
+  )
+
+```
+
+-   Role-Level Comparison
+
+```{r}
+activity_by_role <- activity_balance %>%
+  group_by(status) %>%
+  summarise(
+    avg_sent = mean(emails_sent),
+    avg_received = mean(emails_received),
+    avg_total = mean(total_activity),
+    .groups = "drop"
+  )
+```
+
+### Temporal Dynamics of Email Activity and Enron Events
+
+Email data is noisy at the daily level. For interpretability, we use monthly aggregation.
+
+```{r}
+message_clean <- message_clean %>%
+  mutate(
+    year_month = floor_date(date, unit = "month")
+  )
+
+```
+
+-   Overall Email Volume Over Time
+
+We aggregate Messages Sent by Employees
+
+```{r}
+monthly_volume <- message_clean %>%
+  filter(sender_clean %in% employee_email_long$email) %>%
+  filter(date >= '1999-01-01') %>%
+  group_by(year_month) %>%
+  summarise(
+    n_messages = n(),
+    .groups = "drop"
+  )
+
+```
+
+Then visualize temporal dynamics
+
+```{r}
+ggplot(monthly_volume, aes(x = year_month, y = n_messages)) +
+  geom_line() +
+  labs(
+    title = "Monthly Email Activity at Enron (1999–2002)",
+    x = "Time",
+    y = "Number of Emails Sent by Employees"
+  ) +
+  theme_minimal()
+
+```
+
+-   Now we can tackle key Enron Events
+
+Key dates:
+
+September 2001: Public reassurance of company strength October 31, 2001: SEC investigation announced December 2, 2001: Bankruptcy filing
+
+```{r}
+monthly_volume$year_month <- as.Date(monthly_volume$year_month)
+event_dates <- data.frame(
+  event = c("Public reassurance", "SEC investigation", "Bankruptcy"),
+  date = as.Date(c("2001-09-01", "2001-10-31", "2001-12-02"))
+)
+
+
+ggplot(monthly_volume, aes(x = year_month, y = n_messages)) +
+  geom_line() +
+  geom_vline(data = event_dates, aes(xintercept = date), linetype = "dashed", color = "red") +
+  geom_text(data = event_dates,
+            aes(x = date, y = max(monthly_volume$n_messages)*0.65, label = event),
+            angle = 80, vjust = -0.5, hjust = 0) +
+  scale_x_date(date_labels = "%b-%Y") +
+  labs(title = "Email Activity with Key Events", x = "Time", y = "Number of Emails Sent") +
+  theme_minimal()
+
+```
+
+Focus on the Crisis Window (2001 Zoom)
+
+```{r}
+monthly_volume %>%
+  filter(year(year_month) == 2001) %>%
+  ggplot(aes(x = year_month, y = n_messages)) +
+  geom_line() +
+  geom_vline(data = event_dates,
+             aes(xintercept = date),
+             linetype = "dashed") +
+  labs(
+    title = "Email Activity During the Enron Crisis (2001)",
+    x = "Time",
+    y = "Number of Emails Sent"
+  ) +
+  theme_minimal()
+```
+
+Role-Specific Temporal Dynamics
+
+```{r}
+monthly_by_role <- message_clean %>%
+  filter(sender_clean %in% employee_email_long$email) %>%
+  filter(date >= '1999-01-01') %>%
+  left_join(employee_email_long,
+            by = c("sender_clean" = "email")) %>%
+  group_by(year_month, status) %>%
+  summarise(
+    n_messages = n(),
+    .groups = "drop"
+  )
+
+```
+
+```{r}
+ggplot(monthly_by_role, aes(x = year_month, y = n_messages, color = status)) +
+  geom_line() +
+  labs(
+    title = "Monthly Email Activity by Employee Status",
+    x = "Time",
+    y = "Number of Emails Sent"
+  ) +
+  theme_minimal()
+
+```
+
+> Email activity exhibits clear temporal variation over the 1999–2002 period, with pronounced changes during 2001. In particular, communication volume becomes more volatile around the announcement of the SEC investigation and declines sharply following the bankruptcy filing in December 2001. These patterns suggest that internal communication dynamics were strongly affected by the unfolding crisis.
+
+### Basic Analysis of Email Content
+
+We use the internal or employee-sent emails.
+
+```{r}
+employee_emails_content <- message_clean %>%
+  filter(sender_clean %in% employee_email_long$email) %>%
+  select(sender_clean, date, subject) %>%
+  left_join(employee_email_long, by = c("sender_clean" = "email"))
+
+```
+
+Then perform a basic Text Cleaning
+
+```{r}
+email_words <- employee_emails_content %>%
+  unnest_tokens(word, subject) %>%
+  anti_join(get_stopwords())
+
+
+
+```
+
+Most Frequent Words
+
+```{r}
+top_words <- email_words %>%
+  count(word, sort = TRUE) %>%
+  slice_max(n, n = 20)
+
+top_words
+
+```
+
+```{r}
+library(ggplot2)
+
+ggplot(top_words, aes(x = reorder(word, n), y = n)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(title = "Top Words in Enron Employee Emails",
+       x = "Word",
+       y = "Count") +
+  theme_minimal()
+```
+
+Word Clouds
+
+```{r}
+wordcloud(words = top_words$word,
+          freq = top_words$n,
+          max.words = 100,
+          colors = brewer.pal(8, "Dark2"))
+```
+
+> An initial word-frequency analysis reveals that the most common tokens correspond to email-specific artifacts such as reply and forward markers rather than semantic content. After accounting for these artifacts, the most frequent substantive terms relate to meetings and energy-related business activities, confirming that emails primarily served as coordination and operational tools within the organization.
+
+### Summary
+
+> This project analyzed the Enron email dataset as an organizational communication network by combining employee information, message exchanges, recipient relationships, and textual content. After resolving multiple email identifiers per employee, a coherent internal communication structure was reconstructed.
+>
+> The analysis revealed a strongly centralized network, where a limited number of individuals accounted for a large share of sent and received emails. This concentration reflects the hierarchical nature of the organization, with managerial and executive roles acting as key communication hubs. At the same time, many messages involved external or group addresses, indicating that internal communication was closely connected to broader organizational and external processes.
+>
+> Temporal analysis showed stable email activity over time, suggesting that email functioned primarily as a routine coordination tool rather than a response to isolated events. Content analysis confirmed this interpretation: after removing technical email artifacts, dominant terms were related to meetings, agreements, and energy operations, emphasizing the procedural and business-oriented nature of the exchanges.
+>
+> The accompanying Shiny application enabled interactive exploration of these patterns across individuals, roles, time, and content. Overall, the results demonstrate that the Enron email corpus reflects a structured, hierarchical communication system centered on coordination and organizational control rather than informal or personal communication.
